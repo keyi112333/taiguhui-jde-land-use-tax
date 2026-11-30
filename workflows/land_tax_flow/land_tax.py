@@ -35,6 +35,24 @@ HEADER_ALIASES = {"账号": "帐号"}
 DATE_FORMAT = "yyyy-m-d"
 OUTPUT_NAME = "土地使用税计税表 {company} {period}{suffix}"
 INVALID_FILE_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+# 「是否录入分录」可识别的开启/关闭文本；未配置时默认为开启，保持原有行为。
+ENABLED_TEXTS = ("是", "true", "1", "yes", "y")
+DISABLED_TEXTS = ("否", "false", "0", "no", "n")
+
+
+def entry_enabled(config):
+    """读取「土地使用税配置.是否录入分录」；空白或未配置视为录入。"""
+    raw = config.get("土地使用税配置.是否录入分录", "否")
+    if isinstance(raw, bool):
+        return raw
+    text = str(raw or "").strip().lower()
+    if not text or text in ENABLED_TEXTS:
+        return True
+    if text in DISABLED_TEXTS:
+        return False
+    raise ConfigError(
+        f"土地使用税配置.是否录入分录 必须为「是」或「否」；当前值：{raw!r}"
+    )
 
 
 def _text(value):
@@ -496,7 +514,7 @@ class LandUseTaxFlow:
         logger.info(f"JDE 批号 {batch} 已回写：{path}")
 
     def run(self):
-        """执行单行：复制模板 -> 更新会计期间 -> 更新申报底稿 -> 核对 -> 按需录入分录 -> 回写批号。"""
+        """执行单行：复制模板 -> 更新会计期间 -> 更新申报底稿 -> 核对 -> 按配置及金额录入分录 -> 回写批号。"""
         self.context.set("land_tax_status", "running")
         self.context.set("land_tax_note", None)
         try:
@@ -524,7 +542,8 @@ class LandUseTaxFlow:
                 raise ConfigError(f"土地使用税文件检查未通过：{failed}")
 
             period = f"{self.accounting_period():%Y%m}"
-            upload = self.needs_upload(result)
+            entry = entry_enabled(self.config)
+            upload = entry and self.needs_upload(result)
             self.context.set("land_tax_summary", {
                 "文件": str(path),
                 "公司": str(self.get("公司", "") or "").strip(),
@@ -539,7 +558,11 @@ class LandUseTaxFlow:
             })
 
             if not upload:
-                note = "分录借贷金额均为 0，无需上传"
+                note = (
+                    "已配置不录入分录，仅生成计税表"
+                    if not entry
+                    else "分录借贷金额均为 0，无需上传"
+                )
                 logger.info(f"{path.name} {note}")
                 self.context.set("land_tax_note", note)
                 self.context.set("land_tax_status", "completed")

@@ -12,6 +12,7 @@ from web.browser import BrowserManager
 from workflows.land_tax_flow.land_tax import (
     LandUseTaxFlow,
     configured_period,
+    entry_enabled,
     month_bounds,
 )
 from workflows.land_tax_flow.login_task import JDELoginTask
@@ -81,7 +82,7 @@ class JDEMainTask(TaskBase):
 
     def execute(self) -> bool:
         config = self.context.config
-        if not config.get("JDE配置.jde_url", ""):
+        if entry_enabled(config) and not config.get("JDE配置.jde_url", ""):
             raise ConfigError("请配置 JDE配置.jde_url")
         runs = config.get_rows(RUN_SHEET)
         if not runs:
@@ -241,15 +242,21 @@ class JDEMainTask(TaskBase):
     def run_one(self, run, info=None):
         info = info or self.prepare(run)
         config = self.context.config
-        browser = BrowserManager(headless=read_headless(config.get("JDE配置.headless", False)))
-        self.context.set_browser("JDE", browser)
+        entry = entry_enabled(config)
+        browser = None
+        if entry:
+            browser = BrowserManager(headless=read_headless(config.get("JDE配置.headless", False)))
+            self.context.set_browser("JDE", browser)
+        else:
+            logger.info("已配置不录入分录，跳过 JDE 登录")
         try:
-            browser.start()
-            if not JDELoginTask(self.context).run():
-                raise RuntimeError("JDE 登录失败")
+            if browser is not None:
+                browser.start()
+                if not JDELoginTask(self.context).run():
+                    raise RuntimeError("JDE 登录失败")
             LandUseTaxFlow(self.context).run()
         except Exception:
-            page = browser.get_page()
+            page = browser.get_page() if browser else None
             if page is not None:
                 suffix = "_".join(filter(None, (info.get("short_name"), info.get("company"))))
                 try:
