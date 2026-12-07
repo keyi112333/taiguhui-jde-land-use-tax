@@ -8,6 +8,7 @@ from core.context import TaskContext
 from core.task_base import TaskBase
 from log.loggingConfig import logger
 from utils.credentials import CredentialNotFoundError, read_windows_credential
+from utils.period_dialog import MODE_ENTRY_ONLY
 from web.browser import BrowserManager
 from workflows.land_tax_flow.land_tax import (
     LandUseTaxFlow,
@@ -82,7 +83,9 @@ class JDEMainTask(TaskBase):
 
     def execute(self) -> bool:
         config = self.context.config
-        if entry_enabled(config) and not config.get("JDE配置.jde_url", ""):
+        entry = entry_enabled(config)
+        logger.info(f"是否录入分录：{'是' if entry else '否'}")
+        if entry and not config.get("JDE配置.jde_url", ""):
             raise ConfigError("请配置 JDE配置.jde_url")
         runs = config.get_rows(RUN_SHEET)
         if not runs:
@@ -200,7 +203,8 @@ class JDEMainTask(TaskBase):
         shared_path, short_name, code = parse_shared_path(values["共享盘路径"])
         if not shared_path.is_dir():
             raise ConfigError(f"共享盘路径不存在：{shared_path}")
-        template = find_template(shared_path, short_name)
+        entry_only = str(config.get("土地使用税配置.运行模式") or "").strip() == MODE_ENTRY_ONLY
+        template = None if entry_only else find_template(shared_path, short_name)
 
         try:
             username, _ = read_windows_credential(values["window凭据"])
@@ -220,15 +224,17 @@ class JDEMainTask(TaskBase):
         overrides = {
             "JDE配置.jde_credential_name": values["window凭据"],
             "土地使用税配置.公司": short_name,
-            "土地使用税配置.模板文件": str(template),
             "土地使用税配置.输出目录": str(shared_path),
             "土地使用税配置.分录公司": company,
         }
+        if template is not None:
+            overrides["土地使用税配置.模板文件"] = str(template)
         for key, value in overrides.items():
             config.set(key, value)
         logger.info(
             f"运行参数：凭据={values['window凭据']} 账号={values['凭据账号']} "
-            f"公司={company} 期间={period} 共享盘={shared_path} 模板={template}"
+            f"公司={company} 期间={period} 共享盘={shared_path} "
+            f"模板={template or '（只分录录入，不读取模板）'}"
         )
         return {
             "credential": values["window凭据"],

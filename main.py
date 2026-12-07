@@ -9,7 +9,7 @@ from config.config import SYSTEM_CONFIG_PATH, USER_CONFIG_PATH
 from init.init import initEnv
 from log.loggingConfig import logger
 from utils.helpers import format_time
-from utils.period_dialog import ask_accounting_period
+from utils.period_dialog import MODE_REPORT_ONLY, ask_run_options
 from workflows.land_tax_flow.main_task import JDEMainTask
 
 
@@ -30,13 +30,15 @@ def main():
         logger.error(f"配置文件不存在，请检查路径是否正确: {config_path}")
         raise Exception(f"配置文件不存在，请检查路径是否正确: {config_path}")
 
-    # 运行前弹窗输入会计期间：填写值优先，留空或超时按自然月运行。
-    period = ask_accounting_period()
-    config.set("土地使用税配置.会计期间", period or "")
-    if period:
-        logger.info(f"本次运行会计期间：{period}（弹窗输入）")
-    else:
-        logger.info("未输入会计期间，按自然月运行")
+    # 运行前弹窗输入会计期间与运行模式；弹窗参数优先于配置的分录录入开关。
+    period, mode = ask_run_options()
+    config.set("土地使用税配置.会计期间", period)
+    config.set("土地使用税配置.运行模式", mode)
+    config.set(
+        "土地使用税配置.是否录入分录",
+        "否" if mode == MODE_REPORT_ONLY else "是",
+    )
+    logger.info(f"本次运行参数：会计期间={period}，运行模式={mode}")
 
     initEnv()
 

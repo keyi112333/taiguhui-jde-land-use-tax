@@ -20,6 +20,7 @@ from data_processing.excel_com import (
     write_cells,
 )
 from log.loggingConfig import logger
+from utils.period_dialog import MODE_ENTRY_ONLY, MODE_FULL, MODE_REPORT_ONLY
 from web.JDE.jde_function import create_journal_entry
 
 CALC_SHEET_KEYWORD = "土地使用税计算底稿"
@@ -241,6 +242,10 @@ class LandUseTaxFlow:
     def get(self, key, default=None):
         return self.config.get(f"土地使用税配置.{key}", default)
 
+    def run_mode(self):
+        """弹窗选择的运行模式；未设置时按完整运行。"""
+        return str(self.get("运行模式", MODE_FULL) or MODE_FULL).strip()
+
     def engine(self):
         return str(self.get("重算引擎", "Excel.Application") or "Excel.Application").strip()
 
@@ -291,6 +296,29 @@ class LandUseTaxFlow:
         if destination.resolve() == template.resolve():
             raise ConfigError(f"生成文件不能与模板重合：{destination}")
         return destination
+
+    def existing_output_path(self):
+        """只分录录入：定位共享盘本期已生成的历史运行表（.xlsx/.xls 任一）。"""
+        company = str(self.get("公司", "") or "").strip()
+        if not company or INVALID_FILE_CHARS.search(company):
+            raise ConfigError("土地使用税配置.公司 必填且不能包含文件名非法字符")
+        period = f"{self.accounting_period():%Y%m}"
+        output_dir = Path(str(self.get("输出目录") or self.config.get_path("output")))
+        if not output_dir.is_absolute():
+            output_dir = self.config.get_path("output") / output_dir
+        candidates = [
+            output_dir / OUTPUT_NAME.format(company=company, period=period, suffix=suffix)
+            for suffix in (".xlsx", ".xls")
+        ]
+        found = [path for path in candidates if path.is_file()]
+        if not found:
+            names = "、".join(path.name for path in candidates)
+            raise ConfigError(f"未找到本期历史运行表（{names}），目录：{output_dir}")
+        if len(found) > 1:
+            logger.warning(
+                f"存在多个本期历史运行表，使用 {found[0].name}，忽略 {found[1].name}"
+            )
+        return found[0]
 
     def create_output(self):
         """复制共享盘模板生成带期间的文件；同名文件直接覆盖。"""
@@ -513,11 +541,50 @@ class LandUseTaxFlow:
         )
         logger.info(f"JDE 批号 {batch} 已回写：{path}")
 
+    def run_entry_only(self):
+        """只分录录入：读取共享盘本期历史运行表，仅把表中分录录入 JDE。"""
+        path = self.existing_output_path()
+        period = f"{self.accounting_period():%Y%m}"
+        book: WorkbookData = read_workbook(path, engine=self.engine())
+        calc = find_sheet(book, self.calc_sheet())
+        _, rows = read_journal_rows(calc)
+        debit_total = _sum((row[1] for row in rows), "借项金额")
+        credit_total = _sum((row[2] for row in rows), "贷项金额")
+        tolerance = self.tolerance()
+        upload = abs(debit_total) > tolerance or abs(credit_total) > tolerance
+
+        self.context.set("land_tax_summary", {
+            "文件": str(path),
+            "公司": str(self.get("公司", "") or "").strip(),
+            "分录公司": str(self.get("分录公司", "") or "").strip(),
+            "期间": period,
+            "借项金额合计": str(debit_total),
+            "贷项金额合计": str(credit_total),
+            "分录行数": len(rows),
+            "是否需要上传": "是" if upload else "否",
+            "运行模式": MODE_ENTRY_ONLY,
+        })
+        logger.info(f"只分录录入：读取历史运行表 {path.name}，分录行数：{len(rows)}")
+
+        if not upload:
+            note = "分录借贷金额均为 0，无需上传"
+            logger.info(f"{path.name} {note}")
+            self.context.set("land_tax_note", note)
+            self.context.set("land_tax_status", "completed")
+            return
+
+        batch = self.write_journal(rows, period)
+        self.write_batch_number(path, batch)
+        self.context.set("land_tax_status", "completed")
+
     def run(self):
-        """执行单行：复制模板 -> 更新会计期间 -> 更新申报底稿 -> 核对 -> 按配置及金额录入分录 -> 回写批号。"""
+        """执行单行：只分录录入时读取历史运行表；否则复制模板 -> 更新会计期间 -> 更新申报底稿 -> 核对 -> 按配置及金额录入分录。"""
         self.context.set("land_tax_status", "running")
         self.context.set("land_tax_note", None)
         try:
+            if self.run_mode() == MODE_ENTRY_ONLY:
+                return self.run_entry_only()
+
             path = self.create_output()
             self.update_period(path)
 
@@ -555,14 +622,16 @@ class LandUseTaxFlow:
                 "贷项金额合计": str(result.credit_total),
                 "分录行数": len(result.journal_rows),
                 "是否需要上传": "是" if upload else "否",
+                "运行模式": self.run_mode(),
             })
 
             if not upload:
-                note = (
-                    "已配置不录入分录，仅生成计税表"
-                    if not entry
-                    else "分录借贷金额均为 0，无需上传"
-                )
+                if self.run_mode() == MODE_REPORT_ONLY:
+                    note = "运行模式为只生成运行表，不录入分录"
+                elif not entry:
+                    note = "已配置不录入分录，仅生成计税表"
+                else:
+                    note = "分录借贷金额均为 0，无需上传"
                 logger.info(f"{path.name} {note}")
                 self.context.set("land_tax_note", note)
                 self.context.set("land_tax_status", "completed")
